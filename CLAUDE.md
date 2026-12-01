@@ -17,5 +17,13 @@ new VM and describes how they want Claude to work there; `README.md` explains ea
   owner's Obsidian vault, not here. Its aarch64 workarounds don't apply there and vice versa.
 - Plan (2026-09-26): the owner's always-on Omarchy desktop becomes the main Claude Code machine, reached from the VM
   over SSH + tmux + Tailscale. Setup steps are in the vault at `REMOTE_BASE_SETUP.md`.
+- **Upgrades (Dec. 2026):** the VM is moving from a pre-v0.5.0 Try Omarchy to v1.4.1. `UPGRADE.md` is the procedure;
+  `bin/upgrade-capture` runs on the old VM, `bin/upgrade-restore` on the new one (it reads the old disk at
+  `/run/try-omarchy/previous-vm` after `try-omarchy-import-previous --open`). Upstream's own import skips `~/.claude`,
+  `~/.config` and `~/.local`, so don't rely on it. The new targets (`system`, `flatpaks`, `voice`,
+  `restore-services`) and the restore script were tested on the old VM only (restore in a container with a fake home);
+  the first real run is on the new image, so read their output.
+- The new version fixed Chromium's GPU (v0.5.0) and the audio bridge's module leak (v0.6.0/v1.0.0). Don't carry over
+  `--disable-gpu` or the audio-bridge cleanup drop-in; `upgrade-restore` leaves both behind on purpose.
 - Git on the VM has no global identity. Commit with
   `-c user.name="Joshua Hunt" -c user.email="77076724+jhunt299@users.noreply.github.com"`.

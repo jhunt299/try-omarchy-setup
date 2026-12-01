@@ -1,0 +1,229 @@
+#!/bin/bash
+#
+# upgrade-capture: record everything about this VM that a Try Omarchy upgrade
+# could lose, so the new VM can be put back the way this one is.
+#
+#   upgrade-capture                    record state; changes nothing
+#   upgrade-capture --prepare-shutdown record state, then stop the runners,
+#                                      timers and Docker so the disk is quiet
+#
+# Writes ~/upgrade-carry/<date-time>/. It is a visible folder in the home
+# folder, so it comes across with the rest of the home folder (see
+# UPGRADE.md). It holds a database dump, so it stays on this VM's disk and is
+# private (700); never copy it to the Mac share.
+#
+# Read-only apart from that folder, except with --prepare-shutdown.
+
+set -uo pipefail
+
+prepare=0
+case ${1:-} in
+  --prepare-shutdown) prepare=1 ;;
+  "") ;;
+  *) sed -n '5,7s/^# \{0,3\}//p' "$0"; exit 2 ;;
+esac
+
+stamp=$(date +%Y-%m-%d_%H%M)
+out=$HOME/upgrade-carry/$stamp
+mkdir -p "$out"/{system,sessions,repos,docker,config-diffs}
+chmod 700 "$HOME/upgrade-carry" "$out"
+cd "$out" || exit 1
+
+say() { printf '==> %s\n' "$*"; }
+warn() { printf '!   %s\n' "$*" >&2; }
+
+# ------------------------------------------------------------------ system
+say "System: packages, flatpaks, services, groups"
+{
+  cat /etc/os-release
+  echo
+  omarchy-version 2>/dev/null || pacman -Q omarchy 2>/dev/null
+  uname -a
+} > system/versions.txt 2>&1
+pacman -Qqe > system/pacman-explicit.txt
+pacman -Qqm > system/pacman-foreign.txt   # AUR and hand-built
+pacman -Q > system/pacman-all-versions.txt
+grep -E '^\s*IgnorePkg' /etc/pacman.conf > system/pacman-ignorepkg.txt 2>/dev/null
+flatpak list --app --columns=application,installation,branch > system/flatpaks.txt 2>/dev/null
+id -nG > system/groups.txt
+loginctl show-user "$USER" -p Linger > system/linger.txt
+systemctl --user list-unit-files --state=enabled --no-legend > system/user-units-enabled.txt
+systemctl --user list-units --state=running --no-legend > system/user-units-running.txt
+systemctl list-unit-files --state=enabled --no-legend > system/system-units-enabled.txt
+cp ~/.config/mise/config.toml system/mise-config.toml 2>/dev/null
+mise ls > system/mise-installed.txt 2>/dev/null
+npm ls -g --depth=0 > system/npm-global.txt 2>/dev/null
+# System-level changes the new image will not have: package config files
+# edited on this VM, and files under /etc that no package owns.
+pacman -Qii 2>/dev/null | awk '/^MODIFIED/ {print $2}' | sort > system/etc-modified.txt
+find /etc -type f -readable -not -path '/etc/ca-certificates/*' -not -path '/etc/ssl/*' \
+  -not -path '/etc/pacman.d/gnupg/*' -not -path '/etc/skel/*' -not -name '*-' \
+  -not -name ld.so.cache -not -name machine-id -not -name hostname 2>/dev/null | sort |
+  while read -r f; do pacman -Qoq "$f" >/dev/null 2>&1 || echo "$f"; done > system/etc-unowned.txt
+ls -la ~/.local/share/applications > system/launchers.txt
+ls -la ~/.local/bin > system/local-bin.txt
+ls -la ~/.config/systemd/user > system/user-unit-files.txt
+
+# ---------------------------------------------------------------- sessions
+say "Claude Code sessions and tmux"
+tmux ls -F '#{session_name}	#{pane_current_path}	#{session_created_string}' \
+  > sessions/tmux.tsv 2>/dev/null
+# Fields are separated by \x1f, not tabs: bash's read merges runs of tabs,
+# which would shift every field after an empty one. A session started with a
+# prompt and no -n stores that prompt as its name; only one-line names count.
+US=$'\x1f'
+{
+  for f in ~/.claude/sessions/*.json; do
+    [[ -e $f ]] || continue
+    pid=$(jq -r .pid "$f"); id=$(jq -r '.sessionId // ""' "$f")
+    [[ -n $id ]] || continue
+    name=$(jq -r 'if ((.name // "") | test("\n")) then "" else (.name // "") end' "$f")
+    cwd=$(jq -r .cwd "$f")
+    [[ -r /proc/$pid/cmdline ]] || continue          # session file of a dead process
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+    [[ $cmd == *claude* ]] || continue
+    rc=no; [[ $cmd == *--remote-control* ]] && rc=yes
+    # Which tmux session (if any) the process lives in.
+    tmux_name=""
+    while read -r sname spid; do
+      if pstree -p "$spid" 2>/dev/null | grep -q "($pid)"; then tmux_name=$sname; fi
+    done < <(tmux list-panes -a -F '#{session_name} #{pane_pid}' 2>/dev/null)
+    printf "%s$US%s$US%s$US%s$US%s$US%s$US%s\n" "$pid" "$id" "$name" "$cwd" "$rc" "$tmux_name" "$cmd"
+  done
+} | sort -t"$US" -k2,2 -u > sessions/claude-sessions.raw
+{
+  printf 'session_id\tname\tcwd\tremote_control\ttmux_session\n'
+  while IFS=$US read -r pid id name cwd rc tname cmd; do
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "${name:--}" "$cwd" "$rc" "${tname:--}"
+  done < sessions/claude-sessions.raw
+} > sessions/claude-sessions.tsv
+
+# One command per session that brings it back on the new VM.
+{
+  echo '#!/bin/bash'
+  echo '# Reopen the Claude Code sessions that were running when this was captured.'
+  echo '# Sessions that ran in tmux come back in detached tmux sessions of the same name.'
+  echo 'set -u'
+  while IFS=$US read -r pid id name cwd rc tname cmd; do
+    args="--resume $id"
+    [[ -n $name ]] && args+=" -n $(printf %q "$name")"
+    [[ $rc == yes && -n $name ]] && args+=" --remote-control $(printf %q "$name")"
+    # Keep the model and permission mode the session was started with.
+    [[ $cmd =~ --model\ ([^ ]+) ]] && args+=" --model ${BASH_REMATCH[1]}"
+    [[ $cmd =~ --permission-mode\ ([^ ]+) ]] && args+=" --permission-mode ${BASH_REMATCH[1]}"
+    if [[ -n $tname ]]; then
+      printf 'tmux new-session -d -s %q -c %q %q\n' "$tname" "$cwd" "claude $args"
+    else
+      printf '# was in a terminal window, not tmux:\n# cd %q && claude %s\n' "$cwd" "$args"
+    fi
+  done < sessions/claude-sessions.raw
+} > sessions/resume.sh
+rm -f sessions/claude-sessions.raw
+chmod +x sessions/resume.sh
+
+# ------------------------------------------------------------------- repos
+say "Repositories under ~/Work and ~/Projects"
+{
+  printf 'path\tbranch\tupstream\tunpushed\tchanged_files\tstashes\tworktree_of\n'
+  find ~/Work ~/Projects -maxdepth 3 -name .git \( -type d -o -type f \) \
+    -not -path '*/node_modules/*' -not -path '*/.runners/*' 2>/dev/null | sort | while read -r g; do
+    r=$(dirname "$g")
+    branch=$(git -C "$r" symbolic-ref --short -q HEAD || echo "(detached)")
+    up=$(git -C "$r" rev-parse --abbrev-ref '@{u}' 2>/dev/null || echo "-")
+    unpushed=$(git -C "$r" rev-list --branches HEAD --not --remotes 2>/dev/null | wc -l)
+    changed=$(git -C "$r" status --porcelain 2>/dev/null | grep -vcE 'node_modules|/out/|\.next/')
+    stashes=$(git -C "$r" stash list 2>/dev/null | wc -l)
+    wt="-"; [[ -f $g ]] && wt=$(sed -n 's/^gitdir: \(.*\)\/\.git\/worktrees\/.*/\1/p' "$g")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${r#"$HOME"/}" "$branch" "$up" "$unpushed" "$changed" "$stashes" "$wt"
+  done
+} > repos/repos.tsv
+latest_log=$(ls -t ~/Backups/backup-*.log 2>/dev/null | head -1)
+[[ -n $latest_log ]] && tail -3 "$latest_log" > repos/last-nightly-backup.txt
+
+# ------------------------------------------------------------------ docker
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+  say "Docker: containers, images, volumes"
+  docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' > docker/containers.tsv
+  docker images --format '{{.Repository}}:{{.Tag}}\t{{.Size}}' > docker/images.tsv
+  docker volume ls -q > docker/volumes.txt
+  # The CMS lab database as SQL: consistent while running, and readable by
+  # any MariaDB if the volume copy will not start.
+  if docker ps --format '{{.Names}}' | grep -qx narlab-db-1; then
+    if docker exec narlab-db-1 sh -c 'exec mariadb-dump -uroot -p"$MARIADB_ROOT_PASSWORD" --all-databases --single-transaction --routines --events' \
+        2> docker/narlab-db-dump.err | zstd -q -T2 -o docker/narlab-db.sql.zst; then
+      rm -f docker/narlab-db-dump.err
+    else
+      warn "narlab database dump failed; see docker/narlab-db-dump.err"
+    fi
+  fi
+fi
+
+# ----------------------------------------------------------- config diffs
+say "Config diffs against the image's defaults"
+# The Try Omarchy image seeds new homes from /etc/skel, which differs from
+# Omarchy's own defaults (Mac keyboard, input). Compare with that first, so a
+# diff shows only what was changed on this VM.
+for f in ~/.bashrc ~/.bash_profile ~/.XCompose; do
+  [[ -f $f && -f /etc/skel/${f##*/} ]] || continue
+  cmp -s "/etc/skel/${f##*/}" "$f" || diff -u "/etc/skel/${f##*/}" "$f" > "config-diffs/home${f##*/}.diff"
+done
+for f in ~/.config/hypr/*.lua ~/.config/hypr/*.conf ~/.config/omarchy/shell.json \
+         ~/.config/omarchy/extensions/*.jsonc ~/.config/chromium-flags.conf; do
+  [[ -f $f ]] || continue
+  rel=${f#"$HOME"/.config/}
+  base=""
+  for d in /etc/skel/.config /usr/share/omarchy/config; do
+    [[ -f $d/$rel ]] && { base=$d/$rel; break; }
+  done
+  if [[ -n $base ]]; then
+    cmp -s "$base" "$f" ||
+      diff -u "$base" "$f" > "config-diffs/$(tr / _ <<< "$rel").diff"
+  else
+    cp "$f" "config-diffs/$(tr / _ <<< "$rel").no-default"
+  fi
+done
+
+# ------------------------------------------------------- prepare shutdown
+if ((prepare)); then
+  say "Stopping runners, timers and Docker"
+  systemctl --user stop 'nar-runner@*.service' nar-runner-guard.timer \
+    nar-backup.timer claude-backup.timer 2>/dev/null
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    running=$(docker ps -q)
+    [[ -n $running ]] && docker stop $running >/dev/null
+    docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' > docker/containers-after-stop.tsv
+    # Whole volumes, copied with the containers stopped so they are consistent.
+    img=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -m1 '^mariadb:') || img=""
+    for v in $(docker volume ls -q); do
+      if [[ -n $img ]]; then
+        docker run --rm --entrypoint tar -v "$v":/v:ro -v "$out/docker":/out "$img" \
+          -C /v -cf "/out/volume-$v.tar" . && say "  volume $v saved" ||
+          warn "volume $v could not be saved"
+      fi
+    done
+  fi
+fi
+
+# ----------------------------------------------------------------- summary
+{
+  echo "Captured $(date) on $(cat /etc/hostname 2>/dev/null)"
+  echo
+  echo "Claude sessions running: $(($(wc -l < sessions/claude-sessions.tsv) - 1)) (name, tmux session)"
+  cut -f2,5 sessions/claude-sessions.tsv | tail -n +2 | sed 's/^/  /'
+  echo
+  echo "Repos with work that is only on this VM (unpushed commits, changed files or stashes):"
+  awk -F'\t' 'NR>1 && ($4>0 || $5>0 || $6>0) {printf "  %s  unpushed=%s changed=%s stashes=%s\n", $1, $4, $5, $6}' repos/repos.tsv
+  echo
+  [[ -s repos/last-nightly-backup.txt ]] && { echo "Last nightly backup:"; sed 's/^/  /' repos/last-nightly-backup.txt; }
+  echo
+  echo "Customized config (diffs in config-diffs/):"
+  ls config-diffs | sed 's/^/  /'
+} > SUMMARY.txt
+chmod -R go-rwx "$out"
+
+cat SUMMARY.txt
+echo
+say "Saved to $out"
+if ((prepare)); then
+  say "Next: close the Claude sessions, quit Chromium, then shut down from the power menu."
+fi

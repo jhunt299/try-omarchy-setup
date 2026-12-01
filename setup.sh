@@ -14,7 +14,11 @@
 #   ./setup.sh --check         # report state, change nothing
 #
 #   Targets: 1password obsidian claude espanso voxtype hyprland claude-code
-#            obsidian-jump fonts
+#            obsidian-jump fonts system flatpaks voice restore-services
+#
+# Upgrading from an older Try Omarchy VM: see UPGRADE.md. There, bin/upgrade-restore
+# copies the home folder first, and the hyprland/obsidian-jump targets are not
+# needed (the restored config already has them).
 #
 set -euo pipefail
 
@@ -91,7 +95,7 @@ targets_need_sudo() {
   local t
   for t in "$@"; do
     case "$t" in
-      hyprland|workspaces|claude-code|cc|obsidian-jump|jump) ;;
+      hyprland|workspaces|claude-code|cc|obsidian-jump|jump|flatpaks|voice|restore-services) ;;
       *) return 0 ;;
     esac
   done
@@ -164,9 +168,10 @@ install_1password() {
 # --------------------------------------------------------------- 2) Obsidian
 #
 # Flatpak, not AUR: Flathub publishes an aarch64 build, and the AUR package
-# expects x86_64. The GPU override is the important part — this VM gets no
-# GPU acceleration (no /dev/kvm, no passthrough), and Obsidian's Electron
-# renderer fails to paint without it.
+# expects x86_64. Try Omarchy before v0.5.0 gave the guest no usable GPU, and
+# Obsidian's Electron renderer painted a blank window without software
+# rendering. v0.5.0 and later have GPU acceleration, so the override is now
+# opt-in: OBSIDIAN_SOFTWARE=1 ./setup.sh obsidian (only if the window is blank).
 
 install_obsidian() {
   step "Obsidian"
@@ -185,9 +190,13 @@ install_obsidian() {
     flatpak install -y --noninteractive flathub md.obsidian.Obsidian
   fi
 
-  # Software rendering. Without this Obsidian opens to a blank/black window.
-  info "Forcing software rendering (OBSIDIAN_DISABLE_GPU=1)..."
-  flatpak override --user --env=OBSIDIAN_DISABLE_GPU=1 md.obsidian.Obsidian
+  if [[ ${OBSIDIAN_SOFTWARE:-0} == 1 ]]; then
+    info "Forcing software rendering (OBSIDIAN_DISABLE_GPU=1)..."
+    flatpak override --user --env=OBSIDIAN_DISABLE_GPU=1 md.obsidian.Obsidian
+  else
+    flatpak override --user --unset-env=OBSIDIAN_DISABLE_GPU md.obsidian.Obsidian 2>/dev/null || true
+    skip "GPU rendering (if the window is blank: OBSIDIAN_SOFTWARE=1 ./setup.sh obsidian)"
+  fi
 
   info "Vault access: the Flatpak holds filesystem=home by default, which covers"
   info "~/Documents/Hunt-Remote. Point Obsidian at it on first launch."
@@ -671,6 +680,121 @@ install_fonts() {
   fi
 }
 
+# ------------------------------------------------- 8) system: Docker, linger
+#
+# What the owner added outside the home folder after the first setup run:
+# Docker for the CMS lab (nar-cms-lab: MariaDB, Drupal, n8n), packages for
+# work files, and linger so user services (backups, CI runners) run without a
+# login. Docker group membership is root-equivalent; accepted on this VM
+# because it is sandboxed from the Mac (owner's call, 2026-09-27).
+
+SYSTEM_PKGS=(docker docker-buildx docker-compose libreoffice-fresh papirus-icon-theme wtype rsync zstd)
+
+configure_system() {
+  step "System packages, Docker and linger"
+
+  local missing=()
+  for p in "${SYSTEM_PKGS[@]}"; do pkg_local "$p" || missing+=("$p"); done
+  if ((${#missing[@]})); then
+    info "Installing: ${missing[*]}"
+    sudo pacman -S --needed --noconfirm "${missing[@]}"
+  else
+    skip "packages already installed"
+  fi
+
+  if systemctl is-enabled docker.service >/dev/null 2>&1; then
+    skip "docker.service already enabled"
+  else
+    info "Enabling docker.service..."
+    sudo systemctl enable --now docker.service
+  fi
+
+  if id -nG "$USER" | tr ' ' '\n' | grep -qx docker; then
+    skip "$USER is already in the 'docker' group"
+  else
+    info "Adding $USER to the 'docker' group..."
+    sudo gpasswd -a "$USER" docker
+    warn "Log out and back in before using docker without sudo."
+  fi
+
+  if loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes; then
+    skip "linger already on"
+  else
+    info "Turning on linger (user services run without a login)..."
+    sudo loginctl enable-linger "$USER"
+  fi
+}
+
+# --------------------------------------------------------------- 9) flatpaks
+#
+# Zen is the default browser (user flatpak; ~/.local/bin/zen and the override
+# launcher in ~/.local/share/applications come back with the home folder).
+# Mailspring is the mail client. Their data lives in ~/.var/app.
+
+USER_FLATPAKS=(app.zen_browser.zen com.getmailspring.Mailspring)
+
+install_flatpaks() {
+  step "Flatpaks"
+  have flatpak || die "flatpak missing; run ./setup.sh obsidian first (it installs flatpak)."
+  flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  for app in "${USER_FLATPAKS[@]}"; do
+    if flatpak info --user "$app" >/dev/null 2>&1; then
+      skip "$app already installed"
+    else
+      info "Installing $app..."
+      flatpak install --user -y --noninteractive flathub "$app"
+    fi
+  done
+}
+
+# --------------------------------------------------- 10) voice: Kokoro speech
+#
+# Claude Code reads replies aloud through ~/.local/bin/claude-speak-hook and
+# kokoro-tts, which run in a Python venv. The venv, model and voices come back
+# with the home folder; a venv breaks when the system Python changes version,
+# so this only rebuilds it when it no longer imports.
+
+KOKORO_VENV="$HOME/.local/share/kokoro-venv"
+KOKORO_PIP=(kokoro-onnx==0.4.7 onnxruntime==1.30.0 numpy soundfile)
+
+configure_voice() {
+  step "Kokoro speech (Claude Code reads replies aloud)"
+  if "$KOKORO_VENV/bin/python" -c 'import kokoro_onnx, onnxruntime' 2>/dev/null; then
+    skip "venv works ($("$KOKORO_VENV/bin/python" --version))"
+  else
+    info "Rebuilding the venv for $(python3 --version)..."
+    rm -rf "$KOKORO_VENV"
+    python3 -m venv "$KOKORO_VENV"
+    "$KOKORO_VENV/bin/pip" install -q "${KOKORO_PIP[@]}"
+  fi
+  [[ -f $HOME/.local/share/kokoro/kokoro-v1.0.onnx ]] ||
+    warn "Kokoro model missing in ~/.local/share/kokoro (restore the home folder first)."
+  have claude-speak && info "Test: claude-speak say hello"
+}
+
+# ------------------------------------------- 11) restore-services (upgrade)
+#
+# Turns back on the user services that were on before an upgrade. The unit
+# files come back with the home folder but are not enabled by the copy. The CI
+# runners (nar-runner@1/@2) are left off: they were already stopped before the
+# upgrade (ARM gets no useful jobs); start them by hand if wanted.
+
+RESTORE_UNITS=(espanso.service claude-backup.timer nar-backup.timer)
+
+restore_services() {
+  step "User services"
+  systemctl --user daemon-reload
+  for u in "${RESTORE_UNITS[@]}"; do
+    if [[ ! -f $HOME/.config/systemd/user/$u && ! -f /usr/lib/systemd/user/$u ]]; then
+      skip "$u not present"
+    elif systemctl --user is-enabled "$u" >/dev/null 2>&1; then
+      skip "$u already enabled"
+    else
+      systemctl --user enable --now "$u" && info "enabled $u"
+    fi
+  done
+}
+
 # ------------------------------------------------------------------- report
 
 report() {
@@ -699,6 +823,14 @@ report() {
     "$(pkg_local edk2-aarch64 && pacman -Q edk2-aarch64 | awk '{print $2}' || echo "MISSING")"
   printf '    %-16s %s\n' "input group" \
     "$(id -nG "$USER" | tr ' ' '\n' | grep -qx input && echo "yes" || echo "NO — espanso will not capture keys")"
+  printf '    %-16s %s\n' "docker" \
+    "$(id -nG "$USER" | tr ' ' '\n' | grep -qx docker && systemctl is-active docker >/dev/null 2>&1 && echo "running, in group" || echo "MISSING — ./setup.sh system")"
+  printf '    %-16s %s\n' "linger" \
+    "$(loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes && echo "on" || echo "off — backups only run while logged in")"
+  printf '    %-16s %s\n' "Zen" \
+    "$(flatpak info --user app.zen_browser.zen >/dev/null 2>&1 && echo "installed (flatpak)" || echo "MISSING — ./setup.sh flatpaks")"
+  printf '    %-16s %s\n' "Kokoro voice" \
+    "$("$KOKORO_VENV/bin/python" -c 'import kokoro_onnx' 2>/dev/null && echo "works" || echo "BROKEN — ./setup.sh voice")"
   printf '    %-16s %s\n' "/dev/kvm" \
     "$([[ -e /dev/kvm ]] && echo "present" || echo "absent — Cowork sandbox degraded")"
   echo
@@ -714,7 +846,7 @@ main() {
   fi
 
   local targets=("$@")
-  ((${#targets[@]})) || targets=(1password obsidian claude espanso voxtype hyprland claude-code obsidian-jump fonts)
+  ((${#targets[@]})) || targets=(1password obsidian claude espanso voxtype hyprland claude-code obsidian-jump fonts system flatpaks voice)
 
   if targets_need_sudo "${targets[@]}"; then
     start_sudo_keepalive
@@ -733,7 +865,11 @@ main() {
       claude-code|cc)          configure_claude_code ;;
       obsidian-jump|jump)      configure_obsidian_jump ;;
       fonts|font)              install_fonts ;;
-      *) die "Unknown target: $t (valid: 1password obsidian claude espanso voxtype hyprland claude-code obsidian-jump fonts)" ;;
+      system|docker)           configure_system ;;
+      flatpaks|flatpak)        install_flatpaks ;;
+      voice|kokoro)            configure_voice ;;
+      restore-services)        restore_services ;;
+      *) die "Unknown target: $t (valid: 1password obsidian claude espanso voxtype hyprland claude-code obsidian-jump fonts system flatpaks voice restore-services)" ;;
     esac
   done
 

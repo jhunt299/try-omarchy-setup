@@ -3,8 +3,15 @@
 Automated install of **1Password, Obsidian, Claude Desktop, and Espanso** on a
 fresh Try-Omarchy instance.
 
-**Target:** Omarchy `try-omarchy` channel · aarch64 Arch Linux ARM · running as a
-VM guest on an M4 Max MacBook Pro.
+**Target:** aarch64 Arch Linux ARM running as a VM guest on an M4 Max MacBook Pro.
+Written for Try Omarchy before v0.5.0 (Omarchy `try-omarchy` channel). Try Omarchy
+v1.4.1 runs Omarchy's `edge` channel; **none of this has run on that image yet**, so
+start there with `./setup.sh --check`.
+
+**Moving from an old VM to a new one?** Follow [UPGRADE.md](UPGRADE.md). It uses
+`bin/upgrade-capture` on the old VM and `bin/upgrade-restore` on the new one to
+bring the whole home folder across (Claude Code memory and sessions, repos, Docker,
+app sign-ins), then this script for what lives outside the home folder.
 
 Everything here was derived from the working install on this machine, so each
 workaround below is a fix for a problem that actually happened — not a
@@ -23,8 +30,18 @@ cd try-omarchy-setup
 ```
 
 Targets: `1password` `obsidian` `claude` `espanso` `voxtype` `hyprland`
-`claude-code` `obsidian-jump` `fonts`. `hyprland`, `claude-code` and
-`obsidian-jump` only write config and need no `sudo`.
+`claude-code` `obsidian-jump` `fonts` `system` `flatpaks` `voice`, plus
+`restore-services` (upgrade only, not in the default run). `hyprland`,
+`claude-code`, `obsidian-jump`, `flatpaks`, `voice` and `restore-services` need
+no `sudo`.
+
+- `system`: Docker (packages, `docker.service`, the `docker` group), linger,
+  LibreOffice, Papirus icons, `wtype`, `rsync`, `zstd`.
+- `flatpaks`: Zen (the default browser) and Mailspring, as user flatpaks.
+- `voice`: checks the Kokoro venv that reads Claude's replies aloud, and
+  rebuilds it if the system Python changed.
+- `restore-services`: turns Espanso and the two backup timers back on after an
+  upgrade. The CI runners stay off.
 
 The script is idempotent — re-running skips anything already done, so it is safe
 to run repeatedly or to resume after a failure.
@@ -81,7 +98,7 @@ script just calls it rather than reimplementing any of it:
 > ./setup.sh 1password
 > ```
 
-### Obsidian — Flatpak, and it must not use the GPU
+### Obsidian — Flatpak (and, before Try Omarchy v0.5.0, no GPU)
 
 Flathub publishes an aarch64 build; the AUR package targets x86_64. So: Flatpak.
 
@@ -91,9 +108,10 @@ The critical part is this override:
 flatpak override --user --env=OBSIDIAN_DISABLE_GPU=1 md.obsidian.Obsidian
 ```
 
-This VM has no GPU acceleration. Without the override Obsidian launches to a
-blank window — the Electron renderer never paints. This is the single setting
-that makes Obsidian usable here.
+Before Try Omarchy v0.5.0 the VM had no usable GPU, and without the override
+Obsidian launched to a blank window. v0.5.0 added GPU acceleration, so the
+override is now opt-in: `OBSIDIAN_SOFTWARE=1 ./setup.sh obsidian`. Run plain
+`./setup.sh obsidian` first, and use the override only if the window is blank.
 
 Vault access needs no extra permission: the Flatpak already holds
 `filesystem=home`, which covers `~/Documents/Hunt-Remote`.
@@ -356,8 +374,9 @@ As of the 2026-09-15 image this is handled by the image itself: `/etc/pacman.con
 ships `IgnorePkg = linux-aarch64 linux-aarch64-headers hyprland aquamarine
 hyprtoolkit`, and `hyprland` is pinned to the local `[try-omarchy]` repo at
 0.56.1 (`extra` has moved on to 0.56.2 against the new `aquamarine`). Those
-pins are load-bearing — leave them. If an older instance still aborts, the
-manual equivalent is:
+pins are load-bearing on that image — leave them. (The v1.4.1 image installs
+official Omarchy packages and does not need them.) If an older instance still
+aborts, the manual equivalent is:
 
 ```bash
 sudo pacman -Syu --ignore aquamarine --ignore hyprtoolkit
