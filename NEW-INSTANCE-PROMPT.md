@@ -1,12 +1,52 @@
 # Prompt for a new instance
 
-Paste the block below as your first message to Claude Code on a fresh
-Try-Omarchy VM. It is written in your voice, so it can be pasted verbatim.
+Two prompts. Use **Upgrading** when the new VM replaces an old one (UPGRADE.md,
+step 17). Use **Fresh instance** for a VM with nothing to bring across. Both
+are written in your voice, so they can be pasted verbatim.
+
+## Upgrading
 
 ---
 
-I'm on a fresh Try-Omarchy instance: aarch64 Arch Linux ARM, Omarchy on the
-`try-omarchy` channel, running as a VM guest on an Apple Silicon Mac. None of my
+This is a new Try Omarchy VM (v1.4.1, Omarchy on the `edge` channel, aarch64)
+replacing my old one. I'm partway through `~/Work/try-omarchy-setup/UPGRADE.md`:
+`upgrade-restore home` has copied my home folder from the old VM, and
+`./setup.sh` has run. Read UPGRADE.md and the repo's CLAUDE.md first. Your
+memory came across with `~/.claude`, so read it too.
+
+Please merge my old desktop config into the new one:
+
+- The old config is held in `~/.config-previous/config/` and
+  `~/.config-previous/home/`. What I had changed from the old defaults is in
+  `~/upgrade-carry/<latest>/config-diffs/`. Bring those changes into the new
+  files in `~/.config/hypr/`, `~/.config/omarchy/shell.json` and `~/.bashrc`,
+  using the new files as the base. Never copy an old file over a new one.
+- Try Omarchy now has its own Mac keyboard support. Check each of my
+  Mac-style text keys in `hypr_bindings.lua.diff` against what the new
+  bindings already do, keep mine only where they add something, and tell me
+  which ones you dropped and why.
+- Bring back my `jh.notifications` shell plugin from
+  `~/.config-previous/config/omarchy/plugins/` and the `claude-listen` button
+  on the bar.
+- `./setup.sh hyprland` may already have added the workspace rules block;
+  don't add it twice. The Gmail rule in it is unused.
+- Reload with `hyprctl reload`, check `hyprctl configerrors` and
+  `omarchy restart shell`, and tell me what to test.
+
+Then run `~/Work/try-omarchy-setup/bin/upgrade-restore check` and
+`./setup.sh --check`, and go through UPGRADE.md's "Check" list with me. Record
+anything that had to change in the repo (README, setup.sh) and in your memory.
+Remove the old `--disable-gpu` and audio-bridge notes from memory: the new
+version fixed both.
+
+---
+
+## Fresh instance
+
+---
+
+I'm on a fresh Try-Omarchy instance: aarch64 Arch Linux ARM, Omarchy (the
+`edge` channel on Try Omarchy v1.4.1), running as a VM guest on an Apple Silicon Mac. None of my
 apps or config are set up yet.
 
 Please set this machine up from my repo:
@@ -62,9 +102,9 @@ test it.
 
 Run `./setup.sh --check` and tell me what's still missing and why. Expect
 `fcitx5 MISSING` — that's an upstream gap the script documents but doesn't fix;
-offer me `sudo pacman -S fcitx5 fcitx5-gtk fcitx5-qt`. Also expect
-`omarchy update` to be broken if the `aquamarine`/`hyprland` soname conflict
-hasn't been resolved upstream yet; the README has the workaround.
+offer me `sudo pacman -S fcitx5 fcitx5-gtk fcitx5-qt`. The README's notes on
+`omarchy update` and the `aquamarine`/`hyprland` pins were written for the
+pre-v0.5.0 image; check whether they still apply before acting on them.
 
 ### Two things the repo deliberately leaves out
 

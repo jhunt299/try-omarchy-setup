@@ -1,0 +1,207 @@
+#!/bin/bash
+#
+# upgrade-restore: put this (new) Try Omarchy VM back the way the old one was,
+# by copying from the old VM's disk, which the Mac app attaches read-only.
+#
+#   upgrade-restore home [--dry-run]   copy the home folder (run this first,
+#                                      before opening any app)
+#   upgrade-restore docker             recreate the Docker volumes saved by
+#                                      upgrade-capture --prepare-shutdown
+#   upgrade-restore sessions           reopen the Claude Code sessions
+#   upgrade-restore check              list what still needs doing
+#
+# Open the old disk first:  try-omarchy-import-previous --open
+# Do NOT use the menu's "Import Previous VM" as well: it copies node_modules
+# and build output (about 34 GB) and skips ~/.claude, ~/.config and ~/.local.
+#
+# Rules for the home folder:
+#   * Everything is copied, hidden folders included, except what is rebuilt
+#     or belongs to the old Omarchy (see EXCLUDES).
+#   * The old file wins, except in ~/.config: a folder the new VM already has
+#     there was made by the new Omarchy, so the old one is put in
+#     ~/.config-previous/ to merge by hand (diffs are in
+#     ~/upgrade-carry/<date>/config-diffs/). App data folders in APP_STATE
+#     are the exception: no new default exists for them, the old one wins.
+#   * Anything of the new VM's that a copy replaces is kept in
+#     ~/.config-previous/replaced/.
+
+set -uo pipefail
+
+from=${UPGRADE_FROM:-/run/try-omarchy/previous-vm/home/jh}
+staging=$HOME/.config-previous
+
+# Rebuilt on the new VM, or owned by the old Omarchy. Patterns are rsync
+# filters relative to the home folder; a leading / anchors to it.
+EXCLUDES=(
+  node_modules/ .next/ .turbo/              # npm ci / build rebuild these
+  /.cache/ /.npm/ /.local/share/Trash/
+  /.local/share/flatpak/                    # apps reinstalled; their data is ~/.var
+  /.local/share/omarchy /.local/state/omarchy/   # the old Omarchy's own state
+  /Work/.runners/*/_work/                   # CI job checkouts
+  /Oma                                      # old Mac share link; the new VM makes its own
+  /.config/                                 # handled separately below
+)
+
+# Shell files the new Omarchy writes itself. The new ones stay; the old ones
+# are held in ~/.config-previous/home/ so their custom lines (such as
+# CLOUDFLARE_ACCOUNT_ID in .bashrc) can be added back by hand.
+HELD_DOTFILES=(.bashrc .bash_profile .bash_logout .profile .inputrc .XCompose)
+
+# ~/.config folders that hold an app's own data. The old copy always wins.
+APP_STATE=(1Password BraveSoftware chromium Claude Code Cursor GitHub claude-speak
+  espanso figma gh google-chrome google-chrome-beta google-chrome-for-testing
+  google-chrome-unstable herdr libreoffice microsoft-edge microsoft-edge-dev
+  mimeapps.list mise nar obsidian opencode vivaldi vivaldi-snapshot voxtype yay)
+
+# Never restored: fixes for the old version that the new one doesn't need.
+SKIP_CONFIG=(chromium-flags.conf)
+
+say() { printf '==> %s\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '!   %s\n' "$*" >&2; }
+die() { printf 'upgrade-restore: %s\n' "$*" >&2; exit 1; }
+
+need_old_disk() {
+  [[ -d $from ]] || die "the old home folder is not at $from.
+Run: try-omarchy-import-previous --open"
+}
+
+in_list() { local x=$1; shift; for i in "$@"; do [[ $i == "$x" ]] && return 0; done; return 1; }
+
+restore_home() {
+  local dry=0
+  [[ ${1:-} == --dry-run ]] && dry=1
+  need_old_disk
+  # UPGRADE_TEST=1 skips the user check, for testing against a scratch folder.
+  [[ ${UPGRADE_TEST:-0} == 1 || ( $(id -un) == jh && $HOME == /home/jh ) ]] ||
+    die "run this as user jh with home /home/jh. Git worktrees, Claude Code's memory and
+sessions all store /home/jh paths; a different name breaks them."
+  [[ ${UPGRADE_TEST:-0} == 1 ]] || ! pgrep -x chromium >/dev/null || die "quit Chromium first; it rewrites its profile while running."
+
+  local stamp; stamp=$(date +%Y-%m-%d_%H%M%S)
+  local opts=(-aH --chown=jh:jh --info=stats1)
+  ((dry)) && opts+=(--dry-run) || opts+=(--info=progress2)
+  local filters=()
+  for e in "${EXCLUDES[@]}"; do filters+=(--exclude="$e"); done
+  for e in "${HELD_DOTFILES[@]}"; do filters+=(--exclude="/$e"); done
+
+  say "Home folder (everything but ~/.config)"
+  sudo rsync "${opts[@]}" "${filters[@]}" \
+    --backup --backup-dir="$staging/replaced/$stamp" \
+    "$from/" "$HOME/" || die "copy failed; nothing after this step ran"
+
+  mkdir -p "$staging/home"
+  for e in "${HELD_DOTFILES[@]}"; do
+    [[ -f $from/$e ]] || continue
+    if [[ -e $HOME/$e ]]; then
+      ((dry)) || sudo rsync -a --chown=jh:jh "$from/$e" "$staging/home/"
+      info "held     ~/$e -> ~/.config-previous/home/ (merge by hand)"
+    else
+      ((dry)) || sudo rsync -a --chown=jh:jh "$from/$e" "$HOME/"
+      info "copied   ~/$e"
+    fi
+  done
+
+  say "~/.config"
+  mkdir -p "$staging/config"
+  local entry name
+  for entry in "$from"/.config/* "$from"/.config/.[!.]*; do
+    [[ -e $entry || -L $entry ]] || continue
+    name=${entry##*/}
+    if in_list "$name" "${SKIP_CONFIG[@]}"; then
+      info "skipped  $name (not needed on the new version)"
+    elif [[ $name == systemd ]]; then
+      # Only the units made on the old VM; a unit the new VM already has wins.
+      # The audio bridge fix is not needed on the new version.
+      ((dry)) || sudo rsync -a --chown=jh:jh --ignore-existing \
+        --exclude=omarchy-native-audio-bridge.service.d \
+        --exclude='*.wants/' "$entry/" "$HOME/.config/systemd/"
+      info "copied   systemd/user units (not enabled yet)"
+    elif [[ ! -e $HOME/.config/$name ]] || in_list "$name" "${APP_STATE[@]}"; then
+      ((dry)) || sudo rsync -a --chown=jh:jh --backup --backup-dir="$staging/replaced/$stamp/.config" \
+        "$entry" "$HOME/.config/"
+      info "copied   $name"
+    else
+      ((dry)) || sudo rsync -a --chown=jh:jh "$entry" "$staging/config/"
+      info "held     $name -> ~/.config-previous/config/ (merge by hand)"
+    fi
+  done
+
+  ((dry)) && { say "Dry run: nothing was copied."; return 0; }
+  systemctl --user daemon-reload
+  # The audio fix script for the old version.
+  rm -f "$HOME/.local/bin/omarchy-audio-bridge-cleanup"
+  say "Done. Next: ./setup.sh, then 'upgrade-restore check'."
+}
+
+latest_carry() { ls -d "$HOME"/upgrade-carry/*/ 2>/dev/null | sort | tail -1; }
+
+restore_docker() {
+  local carry; carry=$(latest_carry)
+  [[ -n $carry ]] || die "no ~/upgrade-carry folder; run 'upgrade-restore home' first"
+  command -v docker >/dev/null && docker info >/dev/null 2>&1 ||
+    die "Docker is not running for you. Run './setup.sh docker', then log out and back in."
+  local img=mariadb:11.8 t v
+  docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null
+  shopt -s nullglob
+  local tars=("$carry"docker/volume-*.tar)
+  ((${#tars[@]})) || die "no volume copies in ${carry}docker/ (capture was run without --prepare-shutdown?).
+The database is also in ${carry}docker/narlab-db.sql.zst."
+  for t in "${tars[@]}"; do
+    v=$(basename "$t" .tar); v=${v#volume-}
+    if docker volume inspect "$v" >/dev/null 2>&1; then
+      info "skipped  volume $v (already exists)"
+      continue
+    fi
+    docker volume create "$v" >/dev/null
+    docker run --rm --entrypoint tar -v "$v":/v -v "${carry}docker":/in:ro "$img" \
+      -C /v -xf "/in/volume-$v.tar" && info "restored volume $v" || warn "volume $v failed"
+  done
+  say "Volumes are back. The CMS lab's Drupal image is built locally:"
+  info "cd ~/Work/nar-cms-lab && docker compose build && docker compose up -d"
+}
+
+restore_sessions() {
+  local carry; carry=$(latest_carry)
+  [[ -f ${carry}sessions/resume.sh ]] || die "no resume list in ${carry}sessions/"
+  command -v claude >/dev/null || die "Claude Code is not installed yet (mise install)."
+  say "Reopening Claude Code sessions in tmux"
+  grep '^tmux ' "${carry}sessions/resume.sh" | while read -r line; do
+    s=$(awk '{print $5}' <<< "$line")
+    if tmux has-session -t "$s" 2>/dev/null; then info "skipped  $s (already running)"; continue; fi
+    bash -c "$line" && info "started  $s" || warn "$s failed"
+  done
+  grep '^# cd ' "${carry}sessions/resume.sh" | sed 's/^# /    in a terminal: /'
+  info "Attach with: tmux attach -t <name>"
+}
+
+check() {
+  say "What still needs doing"
+  local carry; carry=$(latest_carry)
+  [[ -d $staging/config ]] && info "Merge held config: ls ~/.config-previous/config (diffs: ${carry}config-diffs/)"
+  gh auth status >/dev/null 2>&1 && info "ok       GitHub CLI signed in" ||
+    info "TODO     gh auth login (or unlock the keyring with the old password)"
+  secret-tool lookup service cloudflare-pages-token profile personal >/dev/null 2>&1 &&
+    info "ok       Cloudflare tokens in the keyring" || info "TODO     set-cf-token personal / digital"
+  command -v docker >/dev/null && id -nG | grep -qw docker && info "ok       Docker" ||
+    info "TODO     ./setup.sh docker, log out and back in, upgrade-restore docker"
+  flatpak info app.zen_browser.zen >/dev/null 2>&1 && info "ok       Zen" || info "TODO     ./setup.sh flatpaks"
+  loginctl show-user "$USER" -p Linger | grep -q yes && info "ok       linger" || info "TODO     ./setup.sh system"
+  "$HOME/.local/share/kokoro-venv/bin/python" -c 'import kokoro_onnx' 2>/dev/null &&
+    info "ok       Kokoro voice" || info "TODO     ./setup.sh voice"
+  local n=0 d
+  for d in "$HOME"/Work/*/; do [[ -f $d/package-lock.json && ! -d $d/node_modules ]] && n=$((n + 1)); done
+  info "$n repos without node_modules: run 'npm ci' in one when you next work in it"
+  if [[ -n $carry ]]; then
+    info "Timers and services to turn back on (were enabled on the old VM):"
+    grep -E 'nar-|claude-backup|espanso' "${carry}system/user-units-enabled.txt" | awk '{print "      systemctl --user enable --now " $1}'
+  fi
+}
+
+case ${1:-} in
+  home) shift; restore_home "$@" ;;
+  docker) restore_docker ;;
+  sessions) restore_sessions ;;
+  check) check ;;
+  *) sed -n '5,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
